@@ -9,6 +9,9 @@ Basic commands:
 * `!rss subscriptions` - List subscriptions (and feed IDs) in the current room.
 * `!rss notice <feed ID> [true/false]` - Set whether the bot should send new
   posts as `m.notice` (if false, they're sent as `m.text`).
+* `!rss image <feed ID> [true/false]` - Set whether the first image of each
+  entry is sent as a separate `m.image` event (affects all rooms subscribed
+  to this feed).
 * `!rss template <feed ID> [new template]` - Change the post template for a
   feed in the current room. If the new template is omitted, the bot replies
   with the current template.
