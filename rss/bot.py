@@ -17,23 +17,30 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from string import Template
 from time import mktime, monotonic, time
+from urllib.parse import urljoin, urlparse
 import asyncio
 import hashlib
 import html
 import io
+import mimetypes
+import os
 import re
 
 import aiohttp
 import attr
 import feedparser
+import imagesize
 
 from maubot import MessageEvent, Plugin, __version__ as maubot_version
 from maubot.handlers import command, event
 from mautrix.types import (
     EventID,
     EventType,
+    ImageInfo,
+    MediaMessageEventContent,
     MessageType,
     PowerLevelStateEventContent,
     RoomID,
@@ -46,6 +53,23 @@ from .db import DBManager, Entry, Feed, Subscription
 from .migrations import upgrade_table
 
 rss_change_level = EventType.find("xyz.maubot.rss", t_class=EventType.Class.STATE)
+
+
+class _FirstImageParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.url: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "img" or self.url:
+            return
+        attr = dict(attrs)
+        url = attr.get("src") or ""
+        if not url.strip():
+            srcset = attr.get("srcset") or ""
+            url = srcset.split(",")[0].strip().split(maxsplit=1)[0] if srcset.strip() else ""
+        if url.strip():
+            self.url = url.strip()
 
 
 class Config(BaseProxyConfig):
@@ -138,12 +162,78 @@ class RSSBot(Plugin):
         except Exception as e:
             self.log.warning(f"Failed to send {entry.id} of {feed.id} to {sub.room_id}: {e}")
 
+    @staticmethod
+    def _extract_first_image_url(summary: str, base_url: str | None = None) -> str | None:
+        # TODO: extract all image URLs (with a per-feed cap) for galleries / multi-panel comics.
+        parser = _FirstImageParser()
+        parser.feed(summary)
+        if not parser.url:
+            return None
+        url = urljoin(base_url, parser.url) if base_url else parser.url
+        return url if urlparse(url).scheme in {"http", "https"} else None
+
+    async def _fetch_image(self, entry: Entry) -> MediaMessageEventContent | None:
+        url = self._extract_first_image_url(entry.summary, entry.link)
+        if not url:
+            return None
+        try:
+            resp = await self.http.get(url, headers=self._feed_get_headers)
+            resp.raise_for_status()
+            mime = (
+                resp.headers.get("Content-Type", "application/octet-stream")
+                .split(";")[0]
+                .strip()
+                .lower()
+            )
+            if not mime.startswith("image/"):
+                self.log.warning(
+                    f"Skipping non-image {url} for entry {entry.id}: Content-Type {mime}"
+                )
+                return None
+            data = await resp.read()
+            mxc = await self.client.upload_media(data, mime_type=mime)
+        except Exception as e:
+            self.log.warning(f"Failed to fetch/upload image {url} for entry {entry.id}: {e}")
+            return None
+        filename = os.path.basename(urlparse(url).path) or "image"
+        if not os.path.splitext(filename)[1]:
+            ext = mimetypes.guess_extension(mime) or ""
+            filename += ext
+        info = ImageInfo(mimetype=mime, size=len(data))
+        try:
+            width, height = imagesize.get(io.BytesIO(data))
+            if width > 0 and height > 0:
+                info.width = width
+                info.height = height
+        except Exception as e:
+            self.log.debug(f"Could not read image dimensions for {url}: {e}")
+        return MediaMessageEventContent(
+            msgtype=MessageType.IMAGE,
+            body=filename,
+            url=mxc,
+            info=info,
+        )
+
+    async def _send_with_image(
+        self, feed: Feed, entry: Entry, sub: Subscription, image: MediaMessageEventContent | None
+    ) -> None:
+        event_id = await self._send(feed, entry, sub)
+        if event_id is None or image is None:
+            return
+        try:
+            await self.client.send_message(sub.room_id, image)
+        except Exception as e:
+            self.log.warning(
+                f"Failed to send image of {entry.id} of {feed.id} to {sub.room_id}: {e}"
+            )
+
     async def _broadcast(
         self, feed: Feed, entry: Entry, subscriptions: list[Subscription]
     ) -> None:
         self.log.debug(f"Broadcasting {entry.id} of {feed.id}")
         spam_sleep = self.config["spam_sleep"]
-        tasks = [self._send(feed, entry, sub) for sub in subscriptions]
+        image = await self._fetch_image(entry) if feed.send_image else None
+        tasks = [self._send_with_image(feed, entry, sub, image) for sub in subscriptions]
         if spam_sleep >= 0:
             for task in tasks:
                 await task
@@ -480,6 +570,25 @@ class RSSBot(Plugin):
         )
         await evt.reply(f"Template for feed ID {feed.id} updated. Sample notification:")
         await self._send(feed, sample_entry, sub)
+
+    @rss.subcommand(
+        "image",
+        aliases=("i",),
+        help="Send the first image of each entry as a separate m.image event "
+        "(useful for comics / photo feeds; affects all rooms subscribed to this feed).",
+    )
+    @command.argument("feed_id", "feed ID", parser=int)
+    @BoolArgument("setting", "true/false")
+    async def command_image(self, evt: MessageEvent, feed_id: int, setting: bool) -> None:
+        if not await self.can_manage(evt):
+            return
+        sub, feed = await self.dbm.get_subscription(feed_id, evt.room_id)
+        if not sub:
+            await evt.reply("This room is not subscribed to that feed")
+            return
+        await self.dbm.set_send_image(feed.id, setting)
+        state = "enabled" if setting else "disabled"
+        await evt.reply(f"Image sending for feed ID {feed.id} is now {state}")
 
     @rss.subcommand(
         "notice", aliases=("n",), help="Set whether or not the bot should send updates as m.notice"

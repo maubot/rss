@@ -67,6 +67,7 @@ class Feed:
 
     next_retry: int = 0
     error_count: int = 0
+    send_image: bool = False
 
     subscriptions: list[Subscription] = attr.ib(factory=lambda: [])
 
@@ -122,7 +123,7 @@ class DBManager:
 
     async def get_feeds(self) -> list[Feed]:
         q = """
-        SELECT id, url, title, subtitle, link, next_retry, error_count,
+        SELECT id, url, title, subtitle, link, next_retry, error_count, send_image,
                room_id, user_id, notification_template, send_notice, title_exclude_filter
         FROM feed INNER JOIN subscription ON feed.id = subscription.feed_id
         """
@@ -138,7 +139,9 @@ class DBManager:
 
     async def get_feeds_by_room(self, room_id: RoomID) -> list[tuple[Feed, UserID, str]]:
         q = """
-        SELECT id, url, title, subtitle, link, next_retry, error_count, user_id, title_exclude_filter FROM feed
+        SELECT id, url, title, subtitle, link, next_retry, error_count, send_image, user_id,
+               title_exclude_filter
+        FROM feed
         INNER JOIN subscription ON feed.id = subscription.feed_id AND subscription.room_id = $1
         """
         rows = await self.db.fetch(q, room_id)
@@ -177,14 +180,17 @@ class DBManager:
                 await conn.executemany(q, records)
 
     async def get_feed_by_url(self, url: str) -> Feed | None:
-        q = "SELECT id, url, title, subtitle, link, next_retry, error_count FROM feed WHERE url=$1"
+        q = (
+            "SELECT id, url, title, subtitle, link, next_retry, error_count, send_image "
+            "FROM feed WHERE url=$1"
+        )
         return Feed.from_row(await self.db.fetchrow(q, url))
 
     async def get_subscription(
         self, feed_id: int, room_id: RoomID
     ) -> tuple[Subscription | None, Feed | None]:
         q = """
-        SELECT id, url, title, subtitle, link, next_retry, error_count,
+        SELECT id, url, title, subtitle, link, next_retry, error_count, send_image,
                room_id, user_id, notification_template, send_notice, title_exclude_filter
         FROM feed LEFT JOIN subscription ON feed.id = subscription.feed_id AND room_id = $2
         WHERE feed.id = $1
@@ -241,3 +247,7 @@ class DBManager:
     ) -> None:
         q = "UPDATE subscription SET title_exclude_filter=$3 WHERE feed_id=$1 AND room_id=$2"
         await self.db.execute(q, feed_id, room_id, title_exclude_filter)
+
+    async def set_send_image(self, feed_id: int, send_image: bool) -> None:
+        q = "UPDATE feed SET send_image=$2 WHERE id=$1"
+        await self.db.execute(q, feed_id, send_image)
